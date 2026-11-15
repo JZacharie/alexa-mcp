@@ -215,6 +215,41 @@ impl AlexaClient {
         Ok(item.clone())
     }
 
+    /// Broadcasts a voice announcement to Alexa devices via the Alexa behaviors API.
+    pub async fn announce(&self, message: &str) -> Result<()> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("The announcement message must not be empty");
+        }
+        let alexa_origin = self.config.amazon_origin().replace("://www.", "://alexa.");
+        let url = format!("{alexa_origin}/api/behaviors/preview");
+        let start_node = json!({
+            "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+            "type": "AlexaAnnouncement",
+            "operationPayload": {
+                "expireAfter": "PT5S",
+                "content": [{
+                    "locale": "fr-FR",
+                    "display": { "title": "Alerte Iris", "body": message },
+                    "speak": { "type": "text", "value": message }
+                }],
+                "target": { "customerId": "" }
+            }
+        });
+        let sequence_json = serde_json::to_string(&json!({
+            "@type": "com.amazon.alexa.behaviors.model.Sequence",
+            "startNode": start_node
+        }))?;
+        let payload = json!({
+            "behaviorId": "PREVIEW",
+            "sequenceJson": sequence_json,
+            "status": "ENABLED"
+        });
+        self.request(Method::POST, &url, Some(payload)).await?;
+        info!("Sent Alexa announcement: {message}");
+        Ok(())
+    }
+
     // ---- Cookies -----------------------------------------------------------
 
     /// Reads the Amazon cookies from the live browser session, optionally

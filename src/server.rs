@@ -61,6 +61,11 @@ pub struct DeleteItemRequest {
     pub item: String,
 }
 
+#[derive(Deserialize)]
+pub struct AnnounceRequest {
+    pub message: String,
+}
+
 /// Builds the HTTP router: MCP transport plus a small REST surface.
 pub fn create_router(state: AppState) -> Router {
     Router::new()
@@ -73,6 +78,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/alexa/items/add", post(alexa_add_handler))
         .route("/api/alexa/items/complete", post(alexa_complete_handler))
         .route("/api/alexa/items/delete", post(alexa_delete_handler))
+        .route("/api/alexa/announce", post(alexa_announce_handler))
         .route("/api/alexa/cookies", get(alexa_cookies_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -212,6 +218,16 @@ async fn alexa_cookies_handler(
             StatusCode::OK,
             Json(json!({ "success": true, "export": export })),
         ),
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn alexa_announce_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<AnnounceRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state.alexa_client.announce(&payload.message).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))),
         Err(error) => internal_error(error),
     }
 }
