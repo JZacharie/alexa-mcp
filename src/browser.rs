@@ -113,15 +113,17 @@ impl BrowserClient {
         let page = self.create_cached_page().await?;
         let session = Session::new(page);
 
+        self.open_origin(&session, origin).await?;
+
         if !cookies.is_empty() {
             let injected = self
                 .inject_cookies(&session, cookies, origin)
                 .await
                 .context("Failed to inject the stored Amazon cookies")?;
-            info!("Injected {injected} stored Amazon cookie(s) before navigating to {origin}");
+            info!("Injected {injected} stored Amazon cookie(s) for {origin}");
+            self.open_origin(&session, origin).await?;
         }
 
-        self.open_origin(&session, origin).await?;
         Ok(session)
     }
 
