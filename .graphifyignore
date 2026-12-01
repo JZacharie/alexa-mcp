@@ -1,0 +1,12 @@
+# LanceDB / repowise caches
+.repowise/
+**/*.pkl
+**/*.txn
+**/*.manifest
+**/*.lance
+
+# Editor / tooling noise
+.claude/
+.vscode/
+
+
