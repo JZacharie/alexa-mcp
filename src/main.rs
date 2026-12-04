@@ -3,17 +3,21 @@ mod browser;
 mod config;
 mod cookies;
 mod mcp;
+mod metrics;
 mod server;
+mod telemetry;
 mod throttle;
 
 use alexa::AlexaClient;
 use browser::BrowserClient;
 use config::AppConfig;
 use mcp::McpHandler;
+use metrics::MetricsRegistry;
 use server::{create_router, AppState};
 use std::sync::Arc;
+use telemetry::OtlpAuditor;
 use tokio::signal;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Default tracing filter, overridable with RUST_LOG.
@@ -37,10 +41,33 @@ async fn main() -> anyhow::Result<()> {
     if config.alexa_cookies.is_empty() {
         info!("No Amazon cookies configured yet: use the alexa_get_cookies tool once logged in");
     }
+    if config.auth_token.is_none() {
+        warn!(
+            "MCP_AUTH_TOKEN is not set: all protected HTTP/MCP endpoints will fail closed with 401"
+        );
+    }
 
+    let metrics = Arc::new(MetricsRegistry::new());
+    let otlp_auditor = Arc::new(OtlpAuditor::new(
+        config.otlp_endpoint.clone(),
+        config.otlp_headers.clone(),
+        config.otlp_service_name.clone(),
+    ));
+    if otlp_auditor.is_enabled() {
+        info!("OTLP audit tracing enabled");
+    }
     let browser_client = BrowserClient::from_config(&config);
-    let alexa_client = Arc::new(AlexaClient::new(config.clone(), browser_client));
-    let mcp_handler = Arc::new(McpHandler::new(alexa_client.clone()));
+    let alexa_client = Arc::new(AlexaClient::new(
+        config.clone(),
+        browser_client,
+        metrics.clone(),
+    ));
+    let _ = alexa_client.session_status().await;
+    let mcp_handler = Arc::new(McpHandler::new(
+        alexa_client.clone(),
+        metrics.clone(),
+        otlp_auditor,
+    ));
 
     if is_stdio {
         info!("Running alexa-mcp in STDIO mode");
@@ -50,6 +77,9 @@ async fn main() -> anyhow::Result<()> {
     let app_state = AppState {
         mcp_handler,
         alexa_client,
+        metrics,
+        auth_token: config.auth_token,
+        cors_allowed_origins: config.cors_allowed_origins,
     };
 
     let router = create_router(app_state);

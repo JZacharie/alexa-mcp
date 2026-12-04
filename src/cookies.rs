@@ -158,6 +158,67 @@ pub fn cookie_header(cookies: &[RawCookie], host: &str) -> Option<String> {
     }
 }
 
+/// Health status of the configured Amazon session cookies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieSessionHealth {
+    Missing,
+    Expired { expired_names: Vec<String> },
+    Valid { count: usize },
+}
+
+/// Returns true if the cookie name is a primary Amazon authentication/session cookie.
+fn is_primary_session_cookie(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "session-id" | "session-token" | "sid")
+        || lower.starts_with("ubid-")
+        || lower.starts_with("at-")
+        || lower.starts_with("sess-at-")
+        || lower.starts_with("x-")
+        || lower.starts_with("sst-")
+}
+
+/// Evaluates whether the cookie set represents a non-empty, unexpired Amazon session.
+pub fn check_session_cookies(cookies: &[RawCookie], now_secs: f64) -> CookieSessionHealth {
+    if cookies.is_empty() {
+        return CookieSessionHealth::Missing;
+    }
+
+    let mut expired_primary = Vec::new();
+    let mut dated_count = 0usize;
+    let mut expired_dated_names = Vec::new();
+
+    for cookie in cookies {
+        if cookie.session == Some(true) {
+            continue;
+        }
+        if let Some(exp) = cookie.expiration_date.filter(|e| *e > 0.0) {
+            dated_count += 1;
+            if exp <= now_secs {
+                expired_dated_names.push(cookie.name.clone());
+                if is_primary_session_cookie(&cookie.name) {
+                    expired_primary.push(cookie.name.clone());
+                }
+            }
+        }
+    }
+
+    if !expired_primary.is_empty() {
+        return CookieSessionHealth::Expired {
+            expired_names: expired_primary,
+        };
+    }
+
+    if dated_count > 0 && expired_dated_names.len() == dated_count {
+        return CookieSessionHealth::Expired {
+            expired_names: expired_dated_names,
+        };
+    }
+
+    CookieSessionHealth::Valid {
+        count: cookies.len(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +280,41 @@ mod tests {
         let parsed = parse_cookies(&json).expect("parse");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "session-id");
+    }
+
+    #[test]
+    fn session_health_detects_missing_valid_and_expired_cookies() {
+        assert_eq!(
+            check_session_cookies(&[], 1_800_000_000.0),
+            CookieSessionHealth::Missing
+        );
+
+        let valid = vec![cookie("session-id", "123")];
+        assert_eq!(
+            check_session_cookies(&valid, 1_700_000_000.0),
+            CookieSessionHealth::Valid { count: 1 }
+        );
+
+        assert_eq!(
+            check_session_cookies(&valid, 1_800_000_000.0),
+            CookieSessionHealth::Expired {
+                expired_names: vec!["session-id".to_string()]
+            }
+        );
+
+        let aux_expired_primary_valid = vec![
+            RawCookie {
+                expiration_date: Some(1_700_000_000.0),
+                ..cookie("cwr_u", "aux")
+            },
+            RawCookie {
+                expiration_date: Some(1_850_000_000.0),
+                ..cookie("session-id", "123")
+            },
+        ];
+        assert_eq!(
+            check_session_cookies(&aux_expired_primary_valid, 1_800_000_000.0),
+            CookieSessionHealth::Valid { count: 2 }
+        );
     }
 }
