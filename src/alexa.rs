@@ -1,14 +1,18 @@
 use crate::browser::BrowserClient;
 use crate::config::AppConfig;
-use crate::cookies::{cookie_header, serialize_cookies, RawCookie};
+use crate::cookies::{
+    check_session_cookies, cookie_header, serialize_cookies, CookieSessionHealth, RawCookie,
+};
+use crate::metrics::MetricsRegistry;
 use crate::throttle::Throttler;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -97,6 +101,21 @@ pub struct CookieExport {
     pub cookies: Vec<RawCookie>,
 }
 
+/// Amazon session readiness state reported by `/ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionReadiness {
+    Ready { cookie_count: usize },
+    Missing,
+    Expired { expired_names: Vec<String> },
+    Unauthorized,
+}
+
+impl SessionReadiness {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
 /// Client for the reverse-engineered Alexa shopping list API.
 pub struct AlexaClient {
     config: AppConfig,
@@ -105,10 +124,16 @@ pub struct AlexaClient {
     throttler: Arc<Throttler>,
     list_id: Mutex<Option<String>>,
     cookies: Arc<Mutex<Vec<RawCookie>>>,
+    session_invalid: Arc<AtomicBool>,
+    metrics: Arc<MetricsRegistry>,
 }
 
 impl AlexaClient {
-    pub fn new(config: AppConfig, browser_client: BrowserClient) -> Self {
+    pub fn new(
+        config: AppConfig,
+        browser_client: BrowserClient,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
         let http = Client::builder()
             .user_agent(MOBILE_UA)
             .timeout(Duration::from_secs(30))
@@ -129,7 +154,37 @@ impl AlexaClient {
             throttler,
             list_id: Mutex::new(None),
             cookies,
+            session_invalid: Arc::new(AtomicBool::new(false)),
+            metrics,
         }
+    }
+
+    pub fn allow_cookie_export(&self) -> bool {
+        self.config.allow_cookie_export
+    }
+
+    /// Evaluates whether the in-memory Amazon session is present, unexpired, and not rejected.
+    pub async fn session_status(&self) -> SessionReadiness {
+        if self.session_invalid.load(Ordering::Relaxed) {
+            self.metrics.set_session_ready(false);
+            return SessionReadiness::Unauthorized;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let cookies = self.cookies.lock().await;
+        let status = match check_session_cookies(&cookies, now_secs) {
+            CookieSessionHealth::Missing => SessionReadiness::Missing,
+            CookieSessionHealth::Expired { expired_names } => {
+                SessionReadiness::Expired { expired_names }
+            }
+            CookieSessionHealth::Valid { count } => SessionReadiness::Ready {
+                cookie_count: count,
+            },
+        };
+        self.metrics.set_session_ready(status.is_ready());
+        status
     }
 
     // ---- Reads -------------------------------------------------------------
@@ -216,37 +271,34 @@ impl AlexaClient {
     }
 
     /// Broadcasts a voice announcement to Alexa devices via the Alexa behaviors API.
-    pub async fn announce(&self, message: &str) -> Result<()> {
+    pub async fn announce(
+        &self,
+        message: &str,
+        title: Option<&str>,
+        locale: Option<&str>,
+    ) -> Result<()> {
         let message = message.trim();
         if message.is_empty() {
             bail!("The announcement message must not be empty");
         }
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Alerte Iris");
+        let locale = locale
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fr-FR");
         let alexa_origin = self.config.amazon_origin().replace("://www.", "://alexa.");
         let url = format!("{alexa_origin}/api/behaviors/preview");
-        let start_node = json!({
-            "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
-            "type": "AlexaAnnouncement",
-            "operationPayload": {
-                "expireAfter": "PT5S",
-                "content": [{
-                    "locale": "fr-FR",
-                    "display": { "title": "Alerte Iris", "body": message },
-                    "speak": { "type": "text", "value": message }
-                }],
-                "target": { "customerId": "" }
-            }
-        });
-        let sequence_json = serde_json::to_string(&json!({
-            "@type": "com.amazon.alexa.behaviors.model.Sequence",
-            "startNode": start_node
-        }))?;
-        let payload = json!({
-            "behaviorId": "PREVIEW",
-            "sequenceJson": sequence_json,
-            "status": "ENABLED"
-        });
+        let payload = build_announce_payload(message, title, locale)?;
         self.request(Method::POST, &url, Some(payload)).await?;
-        info!("Sent Alexa announcement: {message}");
+        info!(
+            event = "alexa_announce_sent",
+            locale = %locale,
+            title = %title,
+            "Sent Alexa announcement"
+        );
         Ok(())
     }
 
@@ -271,6 +323,8 @@ impl AlexaClient {
         if !cookies.is_empty() {
             let mut guard = self.cookies.lock().await;
             *guard = cookies.clone();
+            self.session_invalid.store(false, Ordering::Relaxed);
+            self.metrics.set_session_ready(true);
             info!(
                 "Updated in-memory Amazon session with {} cookie(s)",
                 cookies.len()
@@ -279,21 +333,26 @@ impl AlexaClient {
 
         let saved_to = if save {
             let json = serialize_cookies(&cookies)?;
-            let save_path = if let Some(parent) = self.config.cookies_output_path.parent() {
-                if std::fs::create_dir_all(parent).is_err() {
-                    // Fallback to /tmp if parent is not writable
-                    let tmp = std::path::PathBuf::from("/tmp/.alexa-mcp");
-                    let _ = std::fs::create_dir_all(&tmp);
-                    tmp.join("alexa-cookies.json")
-                } else {
-                    self.config.cookies_output_path.clone()
-                }
-            } else {
-                self.config.cookies_output_path.clone()
-            };
+            let save_path = &self.config.cookies_output_path;
+            if let Some(parent) = save_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Could not create cookie output directory {}",
+                        parent.display()
+                    )
+                })?;
+            }
 
-            std::fs::write(&save_path, json)
+            std::fs::write(save_path, json)
                 .with_context(|| format!("Could not write cookies to {}", save_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(save_path, perms).with_context(|| {
+                    format!("Could not restrict permissions on {}", save_path.display())
+                })?;
+            }
             info!(
                 "Saved {} Amazon cookies to {}",
                 cookies.len(),
@@ -357,15 +416,21 @@ impl AlexaClient {
                             .json(payload);
                     }
 
-                    let response = builder
-                        .send()
-                        .await
-                        .with_context(|| format!("Request to {url} failed"))?;
+                    let response = match builder.send().await {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            self.metrics.record_amazon_request("error");
+                            return Err(err).with_context(|| format!("Request to {url} failed"));
+                        }
+                    };
                     let status = response.status();
 
                     if status == reqwest::StatusCode::UNAUTHORIZED
                         || status == reqwest::StatusCode::FORBIDDEN
                     {
+                        self.session_invalid.store(true, Ordering::Relaxed);
+                        self.metrics.set_session_ready(false);
+                        self.metrics.record_amazon_request("unauthorized");
                         bail!(
                             "Amazon rejected the request (HTTP {}). The session cookies are \
                              missing or expired: log into Amazon in the browser and refresh them \
@@ -376,17 +441,20 @@ impl AlexaClient {
 
                     if RETRYABLE_STATUSES.contains(&status.as_u16()) {
                         last_status = status.as_u16();
+                        self.metrics.record_amazon_request("retry");
                         warn!("Amazon returned HTTP {last_status}; retrying");
                         continue;
                     }
 
                     let text = response.text().await.unwrap_or_default();
                     if !status.is_success() {
+                        self.metrics.record_amazon_request("error");
                         bail!(
                             "Amazon returned HTTP {status}: {}",
                             text.chars().take(300).collect::<String>()
                         );
                     }
+                    self.metrics.record_amazon_request("success");
                     if text.trim().is_empty() {
                         return Ok(Value::Null);
                     }
@@ -394,6 +462,7 @@ impl AlexaClient {
                         format!("Amazon returned invalid JSON ({} bytes)", text.len())
                     });
                 }
+                self.metrics.record_amazon_request("error");
                 bail!(
                     "Amazon kept returning HTTP {last_status} after {} attempts",
                     self.throttler.max_retries() + 1
@@ -401,6 +470,31 @@ impl AlexaClient {
             })
             .await
     }
+}
+
+pub fn build_announce_payload(message: &str, title: &str, locale: &str) -> Result<Value> {
+    let start_node = json!({
+        "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+        "type": "AlexaAnnouncement",
+        "operationPayload": {
+            "expireAfter": "PT5S",
+            "content": [{
+                "locale": locale,
+                "display": { "title": title, "body": message },
+                "speak": { "type": "text", "value": message }
+            }],
+            "target": { "customerId": "" }
+        }
+    });
+    let sequence_json = serde_json::to_string(&json!({
+        "@type": "com.amazon.alexa.behaviors.model.Sequence",
+        "startNode": start_node
+    }))?;
+    Ok(json!({
+        "behaviorId": "PREVIEW",
+        "sequenceJson": sequence_json,
+        "status": "ENABLED"
+    }))
 }
 
 /// Parses the getlistitems payload. The API returns an object keyed by the
@@ -499,5 +593,16 @@ mod tests {
         assert_eq!(ItemStatus::parse("active"), ItemStatus::Active);
         assert_eq!(ItemStatus::parse("completed"), ItemStatus::Completed);
         assert_eq!(ItemStatus::parse("whatever"), ItemStatus::All);
+    }
+
+    #[test]
+    fn builds_announce_payload_with_custom_title_and_locale() {
+        let payload = build_announce_payload("Test message", "Custom Title", "en-US").unwrap();
+        let seq: Value = serde_json::from_str(payload["sequenceJson"].as_str().unwrap()).unwrap();
+        let content = &seq["startNode"]["operationPayload"]["content"][0];
+        assert_eq!(content["locale"], "en-US");
+        assert_eq!(content["display"]["title"], "Custom Title");
+        assert_eq!(content["display"]["body"], "Test message");
+        assert_eq!(content["speak"]["value"], "Test message");
     }
 }

@@ -68,6 +68,18 @@ pub struct AppConfig {
     pub max_retries: u32,
     /// Base retry backoff, in milliseconds (doubles each attempt).
     pub backoff_base_ms: u64,
+    /// Mandatory Bearer token for HTTP/MCP endpoints.
+    pub auth_token: Option<String>,
+    /// Explicit opt-in required to expose raw cookies via alexa_get_cookies.
+    pub allow_cookie_export: bool,
+    /// Explicit CORS allowed origins (empty = no cross-origin wildcard).
+    pub cors_allowed_origins: Vec<String>,
+    /// Optional OTLP HTTP endpoint for audit traces (e.g. OpenObserve).
+    pub otlp_endpoint: Option<String>,
+    /// Optional OTLP HTTP headers (e.g. Authorization=Basic ...).
+    pub otlp_headers: Vec<(String, String)>,
+    /// Service name reported in OTLP telemetry.
+    pub otlp_service_name: String,
 }
 
 impl AppConfig {
@@ -92,6 +104,20 @@ impl AppConfig {
         let cookies_output_path = non_empty_env("ALEXA_COOKIES_OUTPUT")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("alexa-cookies.json"));
+        let auth_token = non_empty_env("MCP_AUTH_TOKEN")
+            .or_else(|| non_empty_env("ALEXA_AUTH_TOKEN"))
+            .or_else(|| non_empty_env("AUTH_TOKEN"));
+        let allow_cookie_export = bool_env("ALEXA_ALLOW_COOKIE_EXPORT", false);
+        let cors_allowed_origins = non_empty_env("CORS_ALLOWED_ORIGINS")
+            .map(|raw| parse_csv(&raw))
+            .unwrap_or_default();
+        let otlp_endpoint = non_empty_env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .or_else(|| non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT"));
+        let otlp_headers = non_empty_env("OTEL_EXPORTER_OTLP_HEADERS")
+            .map(|raw| parse_otlp_headers(&raw))
+            .unwrap_or_default();
+        let otlp_service_name =
+            non_empty_env("OTEL_SERVICE_NAME").unwrap_or_else(|| "alexa-mcp".to_string());
 
         Self {
             bind_addr,
@@ -110,6 +136,12 @@ impl AppConfig {
             jitter_ms: int_env("ALEXA_JITTER_MS", 400),
             max_retries: int_env("ALEXA_MAX_RETRIES", 3) as u32,
             backoff_base_ms: int_env("ALEXA_BACKOFF_BASE_MS", 1500),
+            auth_token,
+            allow_cookie_export,
+            cors_allowed_origins,
+            otlp_endpoint,
+            otlp_headers,
+            otlp_service_name,
         }
     }
 
@@ -136,7 +168,7 @@ impl AppConfig {
     }
 }
 
-/// Base directory for persisted state (~/.alexa-mcp by default, fallback to /tmp/.alexa-mcp).
+/// Base directory for persisted state (~/.alexa-mcp by default, fallback to ./.alexa-mcp).
 fn config_dir() -> PathBuf {
     if let Some(dir) = non_empty_env("ALEXA_CONFIG_DIR") {
         let path = PathBuf::from(dir);
@@ -149,10 +181,6 @@ fn config_dir() -> PathBuf {
         if std::fs::create_dir_all(&path).is_ok() {
             return path;
         }
-    }
-    let fallback = PathBuf::from("/tmp/.alexa-mcp");
-    if std::fs::create_dir_all(&fallback).is_ok() {
-        return fallback;
     }
     PathBuf::from(".alexa-mcp")
 }
@@ -213,5 +241,55 @@ fn bool_env(key: &str, fallback: bool) -> bool {
     match non_empty_env(key).map(|value| value.to_ascii_lowercase()) {
         Some(value) => matches!(value.as_str(), "1" | "true" | "yes" | "on"),
         None => fallback,
+    }
+}
+
+pub fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let (k, v) = entry.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some((k.to_string(), v.to_string()))
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_otlp_headers_and_csv() {
+        let headers = parse_otlp_headers("Authorization=Basic abc==, organization=default ");
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_string(), "Basic abc==".to_string()),
+                ("organization".to_string(), "default".to_string()),
+            ]
+        );
+        assert_eq!(
+            parse_csv("https://a.example, https://b.example "),
+            vec!["https://a.example", "https://b.example"]
+        );
+    }
+
+    #[test]
+    fn config_dir_never_falls_back_to_tmp() {
+        let dir = config_dir();
+        assert!(!dir.starts_with("/tmp"));
     }
 }

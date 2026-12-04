@@ -62,11 +62,14 @@ env:
   BIND_ADDR: "0.0.0.0:8080"
   AMAZON_URL: "https://www.amazon.fr"
   BROWSERLESS_WS_URL: "ws://browserless-chrome.browserless-chrome.svc.cluster.local:3000"
+  ALEXA_ALLOW_COOKIE_EXPORT: "false"
+  OTEL_SERVICE_NAME: "alexa-mcp"
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""
   RUST_LOG: "alexa_mcp=info,tower_http=info"
 
 # Amazon session cookies are embedded in the binary (config/alexa-cookies.json).
-# Set ALEXA_COOKIES_JSON through an ExternalSecret to refresh them without
-# rebuilding the image.
+# Set ALEXA_COOKIES_JSON and MCP_AUTH_TOKEN through an ExternalSecret to refresh
+# them without rebuilding the image.
 externalSecret:
   enabled: false
   secretStoreRef:
@@ -77,6 +80,8 @@ externalSecret:
   data:
     - secretKey: ALEXA_COOKIES_JSON
       remoteProperty: alexa_cookies
+    - secretKey: MCP_AUTH_TOKEN
+      remoteProperty: mcp_auth_token
 
 resources:
   limits:
